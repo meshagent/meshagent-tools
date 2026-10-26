@@ -49,6 +49,20 @@ Some of the built-in MeshAgent toolkits include:
 - ``StorageToolkit``: Provides file operations (read, write, list, etc.)
 - ``DocumentAuthoringToolkit``: Defines tools for manipulating Mesh documents (create document, add element, remove element, etc.)
 
+### Local storage mounts
+
+`StorageToolLocalMount` confines filesystem operations to its configured file or
+directory root. Configured root aliases are resolved when the toolkit is created.
+Symlinks beneath that root are rejected, including links to other locations inside
+the root. Directory listings include link names and their own metadata without
+following their targets. Writes can still create missing roots and parent directories.
+
+Python local mounts require POSIX descriptor-relative filesystem operations and
+fail closed on Windows. Use the Rust toolkit for local mounts on Windows; room
+storage mounts remain available in both implementations. A local `file://` download
+URL is checked when issued; it does not protect a later external consumer against
+filesystem changes after issuance.
+
 ---
 ### Learn more about MeshAgent on our website or check out the docs for additional examples!
 
