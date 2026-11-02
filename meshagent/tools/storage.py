@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ._text_utils import (
     DEFAULT_TOOL_MAX_LENGTH,
-    grep_text,
+    grep_text_async,
     normalize_context_lines,
     normalize_offset,
     truncate_text,
@@ -726,7 +726,7 @@ class GrepFileTool(_StorageTool):
             return TextContent(text="No matches found.")
 
         line_offset = text.count("\n", 0, offset)
-        matches = grep_text(
+        matches = await grep_text_async(
             text=text[offset:],
             pattern=pattern,
             start_line=line_offset + 1,
