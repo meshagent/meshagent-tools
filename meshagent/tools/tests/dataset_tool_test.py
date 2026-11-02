@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 import pyarrow as pa
 import pytest
 
+from meshagent.api import RoomException
 from meshagent.api.messaging import (
     EmptyContent,
     JsonContent,
@@ -259,10 +260,83 @@ def test_dataset_toolkit_tool_order_and_metadata_match_python() -> None:
     )
 
     assert [tool.name for tool in read_only_toolkit.tools] == [
-        "execute_sql",
         "count_users",
         "advanced_search_users",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [False, True])
+@pytest.mark.parametrize("tables", [[], ["users"]])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "DELETE FROM users",
+        "UPDATE users SET name = 'changed'",
+        "INSERT INTO users (id) VALUES (2)",
+        "DROP TABLE users",
+        "/* read */ WITH selected AS (SELECT 1) DELETE FROM users",
+        "SELECT 1",
+    ],
+)
+async def test_read_only_dataset_toolkit_rejects_sql_before_host_rpc(
+    factory, tables, query
+) -> None:
+    room = _FakeRoom()
+    if factory:
+        toolkit = await make_dataset_toolkit(
+            room=room, tables=tables, read_only=True, namespace=["prod"]
+        )
+    else:
+        toolkit = DatasetToolkit(
+            room=room,
+            tables={name: {"id": pa.int64()} for name in tables},
+            read_only=True,
+            namespace=["prod"],
+        )
+    with pytest.raises(RoomException, match="execute_sql.*not found"):
+        await toolkit.execute(
+            context=_tool_context(room),
+            name="execute_sql",
+            input=JsonContent(json={"query": query, "params": None}),
+        )
+    assert room.datasets.execute_sql_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [False, True])
+async def test_read_only_dataset_toolkit_preserves_filtered_reads(factory) -> None:
+    room = _FakeRoom()
+    if factory:
+        toolkit = await make_dataset_toolkit(
+            room=room, tables=["users"], read_only=True, namespace=["prod"]
+        )
+    else:
+        toolkit = DatasetToolkit(
+            room=room,
+            tables={"users": {"id": pa.int64(), "name": pa.string()}},
+            read_only=True,
+            namespace=["prod"],
+        )
+    count = await toolkit.execute(
+        context=_tool_context(room),
+        name="count_users",
+        input=JsonContent(json={"query": {"id": 1, "name": None}}),
+    )
+    search = await toolkit.execute(
+        context=_tool_context(room),
+        name="advanced_search_users",
+        input=JsonContent(json={"where": "id = 1"}),
+    )
+    assert count.json == {"rows": 3}
+    assert search.json == {"rows": [{"id": 1, "name": "Alice"}]}
+    assert room.datasets.count_calls == [
+        {"table": "users", "where": {"id": 1}, "namespace": ["prod"]}
+    ]
+    assert room.datasets.search_calls == [
+        {"table": "users", "where": "id = 1", "namespace": ["prod"]}
+    ]
+    assert room.datasets.execute_sql_calls == []
 
 
 @pytest.mark.asyncio
