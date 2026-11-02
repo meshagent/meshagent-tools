@@ -1,21 +1,21 @@
 import asyncio
 import json
 import os
+import stat
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
+from typing import TypeVar
 
+from meshagent.api import RoomClient, RoomException
+from meshagent.api.messaging import FileContent, JsonContent, LinkContent, TextContent
+from meshagent.api.mime_types import guess_mime_type
+from meshagent.api.room_server_client import StorageEntry
 from pydantic import BaseModel, ConfigDict
 
-from meshagent.api.messaging import JsonContent, LinkContent, FileContent, TextContent
-from meshagent.api.mime_types import guess_mime_type
-from meshagent.api import RoomClient, RoomException
-from meshagent.api.room_server_client import StorageEntry
-
-from .tool import FunctionTool
-from .toolkit import ToolContext, Toolkit
-from .blob import get_bytes_from_url
 from ._text_utils import (
     DEFAULT_TOOL_MAX_LENGTH,
     grep_text,
@@ -24,6 +24,9 @@ from ._text_utils import (
     truncate_text,
     validate_max_length,
 )
+from .blob import get_bytes_from_url
+from .tool import FunctionTool
+from .toolkit import ToolContext, Toolkit
 
 
 class StorageToolMount(BaseModel):
@@ -142,13 +145,11 @@ class StorageToolLocalMount(StorageToolMount):
         path: str,
     ) -> LinkContent:
         local_path = _require_local_path(resolved)
-        file_path = Path(local_path)
-        if not file_path.exists():
-            raise RoomException(f"file not found: {local_path}")
-        if not file_path.is_file():
-            raise RoomException(f"path is not a file: {local_path}")
+        await _check_local_file(local_path)
         name = os.path.basename(path)
-        return LinkContent(name=name, url=file_path.resolve().as_uri())
+        # The prepared path is canonical only through the trusted mount root.
+        # Do not resolve user-controlled components again after validation.
+        return LinkContent(name=name, url=Path(local_path).as_uri())
 
     async def delete_path(
         self,
@@ -162,7 +163,7 @@ class StorageToolLocalMount(StorageToolMount):
 
 
 class StorageToolRoomMount(StorageToolMount):
-    subpath: Optional[str] = None
+    subpath: str | None = None
     room: RoomClient
 
     async def read_file(
@@ -264,8 +265,8 @@ class StorageToolRoomMount(StorageToolMount):
 class _PreparedMount:
     mount: StorageToolMount
     virtual_path: str
-    local_root: Optional[str]
-    room_root: Optional[str]
+    local_root: str | None
+    room_root: str | None
 
 
 @dataclass(frozen=True)
@@ -273,9 +274,9 @@ class _ResolvedStoragePath:
     mount: StorageToolMount
     virtual_path: str
     relative_path: str
-    local_path: Optional[str]
-    room_path: Optional[str]
-    room_root: Optional[str]
+    local_path: str | None
+    room_path: str | None
+    room_root: str | None
 
 
 def _normalize_mount_path(path: str) -> str:
@@ -316,7 +317,7 @@ def _normalize_virtual_path(path: str) -> str:
     return f"/{'/'.join(parts)}"
 
 
-def _normalize_room_root(subpath: Optional[str]) -> str:
+def _normalize_room_root(subpath: str | None) -> str:
     if subpath is None:
         return ""
 
@@ -340,7 +341,7 @@ def _prepare_mounts(mounts: list[StorageToolMount]) -> list[_PreparedMount]:
     for mount in mounts:
         virtual_path = _normalize_mount_path(mount.path)
         if isinstance(mount, StorageToolLocalMount):
-            local_root = os.path.abspath(mount.local_path)
+            local_root = str(Path(mount.local_path).resolve())
             room_root = None
         else:
             local_root = None
@@ -406,7 +407,7 @@ def _resolve_storage_path(
     )
 
 
-def _make_room_path(room_root: Optional[str], relative_path: str) -> str:
+def _make_room_path(room_root: str | None, relative_path: str) -> str:
     room_root = room_root or ""
     relative_path = relative_path.lstrip("/")
 
@@ -428,85 +429,172 @@ def _require_room_path(resolved: _ResolvedStoragePath) -> str:
     return resolved.room_path
 
 
-async def _read_local_file(path: str) -> bytes:
-    def _read() -> bytes:
-        return Path(path).read_bytes()
+# Local mounts deliberately reject descendant symlinks. The trusted configured
+# root is resolved once in _prepare_mounts; subsequent I/O walks from the
+# filesystem root using held directory descriptors, never ambient path opens.
+# Python on Windows has no equivalent dir_fd API, so it must fail closed.
+_CONFINED_LOCAL_IO_SUPPORTED = os.name == "posix"
+_LocalResult = TypeVar("_LocalResult")
 
+
+def _local_metadata(parent: int, name: str) -> os.stat_result:
+    metadata = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if stat.S_ISLNK(metadata.st_mode):
+        raise RoomException("symlinks are not allowed within a local storage mount")
+    return metadata
+
+
+def _local_directory_flags(*, read_entries: bool = False) -> int:
+    access = os.O_RDONLY
+    if not read_entries:
+        # Traversal needs search permission, not permission to list ancestors.
+        if sys.platform == "darwin":
+            access = os.O_SEARCH
+        elif sys.platform.startswith("linux"):
+            access = os.O_PATH
+    return access | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_local_directory(parent: int, name: str, *, read_entries: bool = False) -> int:
+    _local_metadata(parent, name)
+    return os.open(
+        name, _local_directory_flags(read_entries=read_entries), dir_fd=parent
+    )
+
+
+@contextmanager
+def _local_parent(path: str, *, create: bool = False) -> Iterator[tuple[int, str]]:
+    if not _CONFINED_LOCAL_IO_SUPPORTED:
+        raise RoomException(
+            "confined local storage mounts are not supported on this platform"
+        )
+    target = Path(path)
+    if not target.is_absolute() or ".." in target.parts:
+        raise RoomException("invalid local storage path")
+    parent = os.open(target.anchor, _local_directory_flags())
     try:
-        return await asyncio.to_thread(_read)
+        for name in target.parts[1:-1]:
+            try:
+                child = _open_local_directory(parent, name)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                child = _open_local_directory(parent, name)
+            os.close(parent)
+            parent = child
+        yield parent, target.name or "."
+    finally:
+        os.close(parent)
+
+
+async def _run_local_io(
+    path: str, operation: Callable[[], _LocalResult]
+) -> _LocalResult:
+    try:
+        return await asyncio.to_thread(operation)
     except FileNotFoundError:
         raise RoomException(f"file not found: {path}")
     except IsADirectoryError:
         raise RoomException(f"path is a directory: {path}")
+    except OSError as error:
+        raise RoomException(str(error)) from error
+
+
+async def _read_local_file(path: str) -> bytes:
+    def _read() -> bytes:
+        with _local_parent(path) as (parent, name):
+            descriptor = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+            with os.fdopen(descriptor, "rb") as handle:
+                metadata = os.fstat(handle.fileno())
+                if stat.S_ISDIR(metadata.st_mode):
+                    raise IsADirectoryError(path)
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise RoomException(f"path is not a file: {path}")
+                return handle.read()
+
+    return await _run_local_io(path, _read)
 
 
 async def _write_local_bytes(path: str, data: bytes, overwrite: bool) -> None:
     def _write() -> None:
-        if not overwrite and os.path.exists(path):
-            raise RoomException(
-                f"a file already exists at the path: {path}, try another filename"
-            )
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "wb") as handle:
-            handle.write(data)
+        with _local_parent(path, create=True) as (parent, name):
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            if not overwrite:
+                flags |= os.O_EXCL
+            try:
+                descriptor = os.open(name, flags, 0o666, dir_fd=parent)
+            except FileExistsError:
+                raise RoomException(
+                    f"a file already exists at the path: {path}, try another filename"
+                )
+            with os.fdopen(descriptor, "wb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise RoomException(f"path is not a file: {path}")
+                # Truncate only the safely opened regular file, not a pathname.
+                handle.truncate(0)
+                handle.write(data)
 
-    await asyncio.to_thread(_write)
+    await _run_local_io(path, _write)
 
 
 async def _write_local_text(path: str, text: str, overwrite: bool) -> None:
-    def _write() -> None:
-        if not overwrite and os.path.exists(path):
-            raise RoomException(
-                f"a file already exists at the path: {path}, try another filename"
-            )
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-
-    await asyncio.to_thread(_write)
+    await _write_local_bytes(path, text.encode("utf-8"), overwrite)
 
 
 async def _list_local_entries(path: str) -> list[StorageEntry]:
     def _list() -> list[StorageEntry]:
         try:
-            entries = []
-            for entry in os.scandir(path):
-                stat_info = entry.stat()
-                entries.append(
-                    StorageEntry(
-                        name=entry.name,
-                        is_folder=entry.is_dir(),
-                        created_at=datetime.fromtimestamp(
-                            stat_info.st_ctime, tz=timezone.utc
-                        ),
-                        updated_at=datetime.fromtimestamp(
-                            stat_info.st_mtime, tz=timezone.utc
-                        ),
-                    )
-                )
-            return entries
-        except FileNotFoundError:
-            return []
-        except NotADirectoryError:
+            with _local_parent(path) as (parent, name):
+                directory = _open_local_directory(parent, name, read_entries=True)
+                try:
+                    with os.scandir(directory) as children:
+                        entries = []
+                        for entry in children:
+                            metadata = entry.stat(follow_symlinks=False)
+                            entries.append(
+                                StorageEntry(
+                                    name=entry.name,
+                                    is_folder=stat.S_ISDIR(metadata.st_mode),
+                                    created_at=datetime.fromtimestamp(
+                                        metadata.st_ctime, tz=UTC
+                                    ),
+                                    updated_at=datetime.fromtimestamp(
+                                        metadata.st_mtime, tz=UTC
+                                    ),
+                                )
+                            )
+                        return entries
+                finally:
+                    os.close(directory)
+        except (FileNotFoundError, NotADirectoryError):
             return []
 
-    return await asyncio.to_thread(_list)
+    return await _run_local_io(path, _list)
+
+
+async def _check_local_file(path: str) -> None:
+    def _check() -> None:
+        with _local_parent(path) as (parent, name):
+            if not stat.S_ISREG(_local_metadata(parent, name).st_mode):
+                raise RoomException(f"path is not a file: {path}")
+
+    await _run_local_io(path, _check)
 
 
 async def _delete_local_path(path: str) -> None:
     def _delete() -> None:
-        target = Path(path)
-        if not target.exists():
-            raise RoomException(f"file not found: {path}")
-        if target.is_dir():
-            raise RoomException(f"path is not a file: {path}")
-        target.unlink()
+        with _local_parent(path) as (parent, name):
+            if not stat.S_ISREG(_local_metadata(parent, name).st_mode):
+                raise RoomException(f"path is not a file: {path}")
+            os.unlink(name, dir_fd=parent)
 
-    await asyncio.to_thread(_delete)
+    await _run_local_io(path, _delete)
 
 
 class _StorageTool(FunctionTool):
@@ -742,9 +830,7 @@ class ListFilesTool(_StorageTool):
         files = await resolved.mount.list_entries(
             resolved=resolved,
         )
-        return JsonContent(
-            json={"files": list([f.model_dump(mode="json") for f in files])}
-        )
+        return JsonContent(json={"files": [f.model_dump(mode="json") for f in files]})
 
 
 class SaveFileFromUrlTool(_StorageTool):
