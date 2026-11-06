@@ -30,6 +30,8 @@ class _FakeDatasetsClient:
         self.delete_calls: list[dict] = []
         self.inspect_calls: list[dict] = []
         self.execute_sql_calls: list[dict] = []
+        self.read_only_sql_calls: list[dict] = []
+        self.sql_open_error: Exception | None = None
         self.read_sql_query_calls: list[dict] = []
         self.close_sql_query_calls: list[dict] = []
         self.sql_result = DatasetSqlStatement(rows_affected=0)
@@ -93,6 +95,16 @@ class _FakeDatasetsClient:
                 "namespace": namespace,
             }
         )
+        return self.sql_result
+
+    async def open_read_only_sql_query(
+        self, *, query, tables, params=None, namespace=None
+    ):
+        self.read_only_sql_calls.append(
+            {"query": query, "tables": tables, "params": params, "namespace": namespace}
+        )
+        if self.sql_open_error is not None:
+            raise self.sql_open_error
         return self.sql_result
 
     async def read_sql_query(self, *, query_id: str):
@@ -260,6 +272,7 @@ def test_dataset_toolkit_tool_order_and_metadata_match_python() -> None:
     )
 
     assert [tool.name for tool in read_only_toolkit.tools] == [
+        "execute_sql",
         "count_users",
         "advanced_search_users",
     ]
@@ -268,21 +281,12 @@ def test_dataset_toolkit_tool_order_and_metadata_match_python() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("factory", [False, True])
 @pytest.mark.parametrize("tables", [[], ["users"]])
-@pytest.mark.parametrize(
-    "query",
-    [
-        "DELETE FROM users",
-        "UPDATE users SET name = 'changed'",
-        "INSERT INTO users (id) VALUES (2)",
-        "DROP TABLE users",
-        "/* read */ WITH selected AS (SELECT 1) DELETE FROM users",
-        "SELECT 1",
-    ],
-)
-async def test_read_only_dataset_toolkit_rejects_sql_before_host_rpc(
-    factory, tables, query
-) -> None:
+@pytest.mark.parametrize("error", ["SQL write rejected", "tool not found"])
+async def test_read_only_dataset_toolkit_never_falls_back_to_unrestricted_sql(
+    factory, tables, error
+):
     room = _FakeRoom()
+    room.datasets.sql_open_error = RoomException(error)
     if factory:
         toolkit = await make_dataset_toolkit(
             room=room, tables=tables, read_only=True, namespace=["prod"]
@@ -294,13 +298,17 @@ async def test_read_only_dataset_toolkit_rejects_sql_before_host_rpc(
             read_only=True,
             namespace=["prod"],
         )
-    with pytest.raises(RoomException, match="execute_sql.*not found"):
+    with pytest.raises(RoomException, match=error):
         await toolkit.execute(
             context=_tool_context(room),
             name="execute_sql",
-            input=JsonContent(json={"query": query, "params": None}),
+            input=JsonContent(json={"query": "DELETE FROM users", "params": None}),
         )
     assert room.datasets.execute_sql_calls == []
+    call = room.datasets.read_only_sql_calls[0]
+    assert [(table.name, table.namespace) for table in call["tables"]] == [
+        (name, ["prod"]) for name in tables
+    ]
 
 
 @pytest.mark.asyncio
@@ -760,7 +768,10 @@ async def test_dataset_toolkit_advanced_search_uses_room_dataset_search() -> Non
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_returns_rows_and_closes_query() -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_returns_rows_and_closes_query(
+    read_only,
+) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -776,6 +787,7 @@ async def test_dataset_toolkit_execute_sql_returns_rows_and_closes_query() -> No
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     result = await toolkit.execute(
@@ -786,15 +798,23 @@ async def test_dataset_toolkit_execute_sql_returns_rows_and_closes_query() -> No
 
     assert isinstance(result, JsonContent)
     assert result.json == {"kind": "query", "rows": [{"id": 1, "name": "Alice"}]}
-    assert room.datasets.execute_sql_calls[0]["query"] == "select * from users"
-    assert room.datasets.execute_sql_calls[0]["namespace"] == ["prod"]
-    assert room.datasets.execute_sql_calls[0]["params"].to_pylist() == [{"id": 1}]
+    calls = (
+        room.datasets.read_only_sql_calls
+        if read_only
+        else room.datasets.execute_sql_calls
+    )
+    assert calls[0]["query"] == "select * from users"
+    assert calls[0]["namespace"] == ["prod"]
+    assert calls[0]["params"].to_pylist() == [{"id": 1}]
     assert room.datasets.read_sql_query_calls == [{"query_id": "q1"}]
     assert room.datasets.close_sql_query_calls == [{"query_id": "q1"}]
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_empty_query_result_closes_query() -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_empty_query_result_closes_query(
+    read_only,
+) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -807,6 +827,7 @@ async def test_dataset_toolkit_execute_sql_empty_query_result_closes_query() -> 
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     result = await toolkit.execute(
@@ -822,7 +843,8 @@ async def test_dataset_toolkit_execute_sql_empty_query_result_closes_query() -> 
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_concatenates_table_chunks() -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_concatenates_table_chunks(read_only) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -839,6 +861,7 @@ async def test_dataset_toolkit_execute_sql_concatenates_table_chunks() -> None:
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     result = await toolkit.execute(
@@ -857,7 +880,10 @@ async def test_dataset_toolkit_execute_sql_concatenates_table_chunks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_closes_query_after_read_error() -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_closes_query_after_read_error(
+    read_only,
+) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -871,6 +897,7 @@ async def test_dataset_toolkit_execute_sql_closes_query_after_read_error() -> No
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     with pytest.raises(RuntimeError, match="read failed"):
@@ -885,9 +912,10 @@ async def test_dataset_toolkit_execute_sql_closes_query_after_read_error() -> No
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_returns_close_error_after_read_success() -> (
-    None
-):
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_returns_close_error_after_read_success(
+    read_only,
+) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -904,6 +932,7 @@ async def test_dataset_toolkit_execute_sql_returns_close_error_after_read_succes
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     with pytest.raises(RuntimeError, match="close failed"):
@@ -918,7 +947,10 @@ async def test_dataset_toolkit_execute_sql_returns_close_error_after_read_succes
 
 
 @pytest.mark.asyncio
-async def test_dataset_toolkit_execute_sql_close_error_masks_read_error() -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_dataset_toolkit_execute_sql_close_error_masks_read_error(
+    read_only,
+) -> None:
     room = _FakeRoom()
     schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
     room.datasets.sql_result = DatasetSqlQuery(schema=schema, query_id="q1")
@@ -933,6 +965,7 @@ async def test_dataset_toolkit_execute_sql_close_error_masks_read_error() -> Non
         },
         namespace=["prod"],
         room=room,
+        read_only=read_only,
     )
 
     with pytest.raises(RuntimeError, match="close failed"):

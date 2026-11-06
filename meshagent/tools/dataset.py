@@ -7,6 +7,7 @@ from meshagent.api.room_server_client import (
     decode_records,
     DatasetSqlQuery,
     DatasetSqlStatement,
+    SqlTableReference,
     RoomClient,
 )
 from meshagent.tools.strict_schema import ensure_strict_json_schema
@@ -864,15 +865,21 @@ class ExecuteSqlTool(_DatasetTool):
         *,
         room: RoomClient,
         namespace: Optional[list[str]] = None,
+        read_only_tables: Optional[list[str]] = None,
     ):
-        self.namespace = namespace
+        self.namespace = list(namespace) if namespace is not None else None
+        self._read_only_tables = (
+            tuple(read_only_tables) if read_only_tables is not None else None
+        )
 
         super().__init__(
             room=room,
             name="execute_sql",
             title="execute SQL",
             description=(
-                "execute a DataFusion SQL query or statement against the room datasets. "
+                "execute a read-only DataFusion SQL query against the configured dataset tables."
+                if read_only_tables is not None
+                else "execute a DataFusion SQL query or statement against the room datasets. "
                 "SELECT-like commands return rows; update, delete, DDL, and other statements return rows_affected."
             ),
             input_schema={
@@ -882,7 +889,11 @@ class ExecuteSqlTool(_DatasetTool):
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "a DataFusion SQL query or statement",
+                        "description": (
+                            "a read-only DataFusion SQL query"
+                            if read_only_tables is not None
+                            else "a DataFusion SQL query or statement"
+                        ),
                     },
                     "params": {
                         "anyOf": [
@@ -912,11 +923,22 @@ class ExecuteSqlTool(_DatasetTool):
                 [_normalize_dataset_tool_record(params)]
             )
 
-        result = await self.room.datasets.execute_sql(
-            query=query,
-            params=arrow_params,
-            namespace=self.namespace,
-        )
+        if self._read_only_tables is not None:
+            result = await self.room.datasets.open_read_only_sql_query(
+                query=query,
+                tables=[
+                    SqlTableReference(name=table, namespace=self.namespace)
+                    for table in self._read_only_tables
+                ],
+                params=arrow_params,
+                namespace=self.namespace,
+            )
+        else:
+            result = await self.room.datasets.execute_sql(
+                query=query,
+                params=arrow_params,
+                namespace=self.namespace,
+            )
         if isinstance(result, DatasetSqlStatement):
             return {
                 "kind": "statement",
@@ -969,9 +991,13 @@ class DatasetToolkit(Toolkit):
             for table, schema in tables.items()
         }
         tools = []
-        # SQL uses the host client's authority and can execute mutations or DDL.
-        if not read_only:
-            tools.append(ExecuteSqlTool(room=room, namespace=namespace))
+        tools.append(
+            ExecuteSqlTool(
+                room=room,
+                namespace=namespace,
+                read_only_tables=list(table_schemas) if read_only else None,
+            )
+        )
 
         for table, schema in table_schemas.items():
             if not read_only:
