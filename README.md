@@ -53,13 +53,28 @@ Some of the built-in MeshAgent toolkits include:
 
 `StorageToolLocalMount` confines filesystem operations to its configured file or
 directory root. Configured root aliases are resolved when the toolkit is created.
-Symlinks beneath that root are rejected, including links to other locations inside
-the root. Directory listings include link names and their own metadata without
+Python and Rust local mounts follow symlinks whose resolution stays inside that
+root. Relative links, chains, and absolute targets beneath the canonical root are
+supported. A link cannot traverse above the root, even if it would later return
+inside; loops and links escaping the root are rejected. Each filesystem open
+remains relative to held directory handles and refuses links swapped in after
+resolution. Directory listings include link names and their own metadata without
 following their targets. Writes can still create missing roots and parent directories.
+`overwrite=False` refuses an existing final link, including a dangling link.
+Deleting a link to an in-root file removes the link and preserves the target file.
 
-Python local mounts require POSIX descriptor-relative filesystem operations and
-fail closed on Windows. Use the Rust toolkit for local mounts on Windows; room
-storage mounts remain available in both implementations. A local `file://` download
+Python local mounts use descriptor-relative operations on POSIX and a Windows
+handle backend implemented with the standard library's `ctypes`. Windows supports
+ordinary drive and UNC share roots, confined symlinks, and confined directory
+junctions. Unknown reparse-point types, device namespaces, alternate data streams,
+and ambiguous Windows names are rejected. During an operation, Windows handles
+prevent the directories and links being used from being renamed or retargeted;
+conflicting access by another process can produce a sharing error. Creating a
+symlink still requires the permissions Windows normally requires; ordinary file
+operations do not require administrator privileges. The public toolkit API and
+room storage mounts are unchanged, and no compiled Python extension is required.
+
+A local `file://` download
 URL is checked when issued; it does not protect a later external consumer against
 filesystem changes after issuance.
 

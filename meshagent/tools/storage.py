@@ -3,6 +3,7 @@ import json
 import os
 import stat
 import sys
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from meshagent.api.mime_types import guess_mime_type
 from meshagent.api.room_server_client import StorageEntry
 from pydantic import BaseModel, ConfigDict
 
+from . import _storage_windows
 from ._text_utils import (
     DEFAULT_TOOL_MAX_LENGTH,
     grep_text_async,
@@ -103,7 +105,7 @@ class StorageToolLocalMount(StorageToolMount):
         local_path = _require_local_path(resolved)
         filename = os.path.basename(path)
         mime_type = guess_mime_type(local_path) or "application/octet-stream"
-        data = await _read_local_file(local_path)
+        data = await _read_local_file(local_path, root=_require_local_root(resolved))
         return FileContent(mime_type=mime_type, name=filename, data=data)
 
     async def write_text(
@@ -116,7 +118,9 @@ class StorageToolLocalMount(StorageToolMount):
     ) -> None:
         self._ensure_writable(path)
         local_path = _require_local_path(resolved)
-        await _write_local_text(local_path, text, overwrite)
+        await _write_local_text(
+            local_path, text, overwrite, root=_require_local_root(resolved)
+        )
 
     async def write_bytes(
         self,
@@ -128,7 +132,9 @@ class StorageToolLocalMount(StorageToolMount):
     ) -> None:
         self._ensure_writable(path)
         local_path = _require_local_path(resolved)
-        await _write_local_bytes(local_path, data, overwrite)
+        await _write_local_bytes(
+            local_path, data, overwrite, root=_require_local_root(resolved)
+        )
 
     async def list_entries(
         self,
@@ -136,7 +142,7 @@ class StorageToolLocalMount(StorageToolMount):
         resolved: "_ResolvedStoragePath",
     ) -> list[StorageEntry]:
         local_path = _require_local_path(resolved)
-        return await _list_local_entries(local_path)
+        return await _list_local_entries(local_path, root=_require_local_root(resolved))
 
     async def get_download_url(
         self,
@@ -145,11 +151,11 @@ class StorageToolLocalMount(StorageToolMount):
         path: str,
     ) -> LinkContent:
         local_path = _require_local_path(resolved)
-        await _check_local_file(local_path)
+        target = await _check_local_file(local_path, root=_require_local_root(resolved))
         name = os.path.basename(path)
-        # The prepared path is canonical only through the trusted mount root.
-        # Do not resolve user-controlled components again after validation.
-        return LinkContent(name=name, url=Path(local_path).as_uri())
+        # Use the confined target, without resolving the link again. As with any
+        # file URL, a later external consumer is not protected against changes.
+        return LinkContent(name=name, url=Path(target).as_uri())
 
     async def delete_path(
         self,
@@ -159,7 +165,7 @@ class StorageToolLocalMount(StorageToolMount):
     ) -> None:
         self._ensure_writable(path)
         local_path = _require_local_path(resolved)
-        await _delete_local_path(local_path)
+        await _delete_local_path(local_path, root=_require_local_root(resolved))
 
 
 class StorageToolRoomMount(StorageToolMount):
@@ -275,6 +281,7 @@ class _ResolvedStoragePath:
     virtual_path: str
     relative_path: str
     local_path: str | None
+    local_root: str | None
     room_path: str | None
     room_root: str | None
 
@@ -386,6 +393,11 @@ def _resolve_storage_path(
     room_root = selected.room_root
 
     if selected.local_root is not None:
+        if os.name == "nt":
+            try:
+                _storage_windows.validate_relative_path(relative_path)
+            except OSError as error:
+                raise RoomException(str(error)) from error
         local_path = os.path.normpath(os.path.join(selected.local_root, relative_path))
         if os.path.commonpath([selected.local_root, local_path]) != selected.local_root:
             raise RoomException(f"path escapes the storage mount: {path}")
@@ -402,6 +414,7 @@ def _resolve_storage_path(
         virtual_path=virtual_path,
         relative_path=relative_path,
         local_path=local_path,
+        local_root=selected.local_root,
         room_path=room_path,
         room_root=room_root,
     )
@@ -423,17 +436,22 @@ def _require_local_path(resolved: _ResolvedStoragePath) -> str:
     return resolved.local_path
 
 
+def _require_local_root(resolved: _ResolvedStoragePath) -> str:
+    if resolved.local_root is None:
+        raise RoomException("local root is not available for this mount")
+    return resolved.local_root
+
+
 def _require_room_path(resolved: _ResolvedStoragePath) -> str:
     if resolved.room_path is None:
         raise RoomException("room path is not available for this mount")
     return resolved.room_path
 
 
-# Local mounts deliberately reject descendant symlinks. The trusted configured
-# root is resolved once in _prepare_mounts; subsequent I/O walks from the
-# filesystem root using held directory descriptors, never ambient path opens.
-# Python on Windows has no equivalent dir_fd API, so it must fail closed.
-_CONFINED_LOCAL_IO_SUPPORTED = os.name == "posix"
+# The trusted configured root is resolved once in _prepare_mounts. Open that
+# root without following links; only descendants may follow confined links.
+# Windows uses a separate handle-relative backend through ctypes.
+_CONFINED_LOCAL_IO_SUPPORTED = os.name in {"posix", "nt"}
 _LocalResult = TypeVar("_LocalResult")
 
 
@@ -464,7 +482,7 @@ def _open_local_directory(parent: int, name: str, *, read_entries: bool = False)
 
 @contextmanager
 def _local_parent(path: str, *, create: bool = False) -> Iterator[tuple[int, str]]:
-    if not _CONFINED_LOCAL_IO_SUPPORTED:
+    if not _CONFINED_LOCAL_IO_SUPPORTED or os.name != "posix":
         raise RoomException(
             "confined local storage mounts are not supported on this platform"
         )
@@ -491,11 +509,103 @@ def _local_parent(path: str, *, create: bool = False) -> Iterator[tuple[int, str
         os.close(parent)
 
 
+@contextmanager
+def _local_target(
+    path: str, *, root: str, create: bool = False, follow_leaf: bool = True
+) -> Iterator[tuple[int, str, str]]:
+    """Resolve links using held parents, never letting a target leave root.
+
+    Every subsequent open still uses O_NOFOLLOW. A name swapped after inspection
+    therefore fails closed. Parent traversal pops a held descriptor instead of
+    opening '..', which could point elsewhere after a directory is renamed.
+    """
+    root_path = Path(root)
+    relative = Path(path).relative_to(root_path)
+    with _local_parent(root, create=create) as (parent, name):
+        if not relative.parts:
+            yield parent, name, root
+            return
+        if create:
+            try:
+                os.mkdir(name, dir_fd=parent)
+            except FileExistsError:
+                pass
+        directories = [_open_local_directory(parent, name)]
+        names: list[str] = []
+        pending = deque(relative.parts)
+        links = 0
+        try:
+            while pending:
+                name = pending.popleft()
+                if name == ".":
+                    continue
+                if name == "..":
+                    if not names:
+                        raise RoomException("symlink escapes the storage mount")
+                    os.close(directories.pop())
+                    names.pop()
+                    continue
+                parent = directories[-1]
+                leaf = not pending
+                if leaf and not follow_leaf:
+                    yield parent, name, str(root_path.joinpath(*names, name))
+                    return
+                try:
+                    metadata = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    if leaf:
+                        yield parent, name, str(root_path.joinpath(*names, name))
+                        return
+                    if not create:
+                        raise
+                    try:
+                        os.mkdir(name, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                else:
+                    if stat.S_ISLNK(metadata.st_mode):
+                        links += 1
+                        if links > 40:
+                            raise RoomException(
+                                "too many symlinks in local storage path"
+                            )
+                        target = Path(os.readlink(name, dir_fd=parent))
+                        if target.is_absolute():
+                            try:
+                                target = target.relative_to(root_path)
+                            except ValueError:
+                                raise RoomException(
+                                    "symlink escapes the storage mount"
+                                ) from None
+                            while len(directories) > 1:
+                                os.close(directories.pop())
+                            names.clear()
+                        pending.extendleft(reversed(target.parts))
+                        continue
+                if leaf:
+                    yield parent, name, str(root_path.joinpath(*names, name))
+                    return
+                directories.append(_open_local_directory(parent, name))
+                names.append(name)
+            yield directories[-1], ".", str(root_path.joinpath(*names))
+        finally:
+            for directory in reversed(directories):
+                os.close(directory)
+
+
 async def _run_local_io(
     path: str, operation: Callable[[], _LocalResult]
 ) -> _LocalResult:
+    if not _CONFINED_LOCAL_IO_SUPPORTED:
+        raise RoomException(
+            "confined local storage mounts are not supported on this platform"
+        )
     try:
         return await asyncio.to_thread(operation)
+    except FileExistsError:
+        raise RoomException(
+            f"a file already exists at the path: {path}, try another filename"
+        )
     except FileNotFoundError:
         raise RoomException(f"file not found: {path}")
     except IsADirectoryError:
@@ -504,9 +614,11 @@ async def _run_local_io(
         raise RoomException(str(error)) from error
 
 
-async def _read_local_file(path: str) -> bytes:
+async def _read_local_file(path: str, *, root: str) -> bytes:
     def _read() -> bytes:
-        with _local_parent(path) as (parent, name):
+        if os.name == "nt":
+            return _storage_windows.read_file(path, root)
+        with _local_target(path, root=root) as (parent, name, _):
             descriptor = os.open(
                 name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
             )
@@ -521,9 +633,18 @@ async def _read_local_file(path: str) -> bytes:
     return await _run_local_io(path, _read)
 
 
-async def _write_local_bytes(path: str, data: bytes, overwrite: bool) -> None:
+async def _write_local_bytes(
+    path: str, data: bytes, overwrite: bool, *, root: str
+) -> None:
     def _write() -> None:
-        with _local_parent(path, create=True) as (parent, name):
+        if os.name == "nt":
+            _storage_windows.write_file(path, root, data, overwrite)
+            return
+        with _local_target(path, root=root, create=True, follow_leaf=overwrite) as (
+            parent,
+            name,
+            _,
+        ):
             flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
             if not overwrite:
                 flags |= os.O_EXCL
@@ -543,14 +664,26 @@ async def _write_local_bytes(path: str, data: bytes, overwrite: bool) -> None:
     await _run_local_io(path, _write)
 
 
-async def _write_local_text(path: str, text: str, overwrite: bool) -> None:
-    await _write_local_bytes(path, text.encode("utf-8"), overwrite)
+async def _write_local_text(
+    path: str, text: str, overwrite: bool, *, root: str
+) -> None:
+    await _write_local_bytes(path, text.encode("utf-8"), overwrite, root=root)
 
 
-async def _list_local_entries(path: str) -> list[StorageEntry]:
+async def _list_local_entries(path: str, *, root: str) -> list[StorageEntry]:
     def _list() -> list[StorageEntry]:
+        if os.name == "nt":
+            return [
+                StorageEntry(
+                    name=entry.name,
+                    is_folder=entry.is_folder,
+                    created_at=entry.created_at,
+                    updated_at=entry.updated_at,
+                )
+                for entry in _storage_windows.list_entries(path, root)
+            ]
         try:
-            with _local_parent(path) as (parent, name):
+            with _local_target(path, root=root) as (parent, name, _):
                 directory = _open_local_directory(parent, name, read_entries=True)
                 try:
                     with os.scandir(directory) as children:
@@ -578,20 +711,31 @@ async def _list_local_entries(path: str) -> list[StorageEntry]:
     return await _run_local_io(path, _list)
 
 
-async def _check_local_file(path: str) -> None:
-    def _check() -> None:
-        with _local_parent(path) as (parent, name):
+async def _check_local_file(path: str, *, root: str) -> str:
+    def _check() -> str:
+        if os.name == "nt":
+            return _storage_windows.check_file(path, root)
+        with _local_target(path, root=root) as (parent, name, target):
             if not stat.S_ISREG(_local_metadata(parent, name).st_mode):
                 raise RoomException(f"path is not a file: {path}")
+            return target
 
-    await _run_local_io(path, _check)
+    return await _run_local_io(path, _check)
 
 
-async def _delete_local_path(path: str) -> None:
+async def _delete_local_path(path: str, *, root: str) -> None:
     def _delete() -> None:
-        with _local_parent(path) as (parent, name):
-            if not stat.S_ISREG(_local_metadata(parent, name).st_mode):
-                raise RoomException(f"path is not a file: {path}")
+        if os.name == "nt":
+            _storage_windows.delete_file(path, root)
+            return
+        with _local_target(path, root=root, follow_leaf=False) as (parent, name, _):
+            # Check the confined referent, then unlink the original leaf through
+            # its held parent. Deleting a symlink must not delete its target.
+            with _local_target(path, root=root) as (target_parent, target_name, _):
+                if not stat.S_ISREG(
+                    _local_metadata(target_parent, target_name).st_mode
+                ):
+                    raise RoomException(f"path is not a file: {path}")
             os.unlink(name, dir_fd=parent)
 
     await _run_local_io(path, _delete)
