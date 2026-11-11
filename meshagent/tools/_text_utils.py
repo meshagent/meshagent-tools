@@ -3,12 +3,6 @@ from __future__ import annotations
 import re
 
 from meshagent.api import RoomException
-from meshagent.api.bounded_regex import (
-    MAX_INPUT_BYTES,
-    RegexLimitError,
-    matching_indices,
-    matching_indices_async,
-)
 
 DEFAULT_TOOL_MAX_LENGTH = 20000
 TRUNCATION_NOTICE = "\n\n[results were truncated. Use offset to read more.]"
@@ -70,60 +64,33 @@ def grep_text(
     before: int = 0,
     after: int = 0,
 ) -> str:
-    normalized_pattern, lines = _grep_input(text, pattern)
-    try:
-        indices = matching_indices(normalized_pattern, lines)
-    except re.error as ex:
-        raise RoomException(f"invalid regular expression pattern: {ex}") from ex
-    return _format_grep(lines, indices, start_line, before, after)
-
-
-async def grep_text_async(
-    *,
-    text: str,
-    pattern: str,
-    start_line: int = 1,
-    before: int = 0,
-    after: int = 0,
-) -> str:
-    normalized_pattern, lines = _grep_input(text, pattern)
-    try:
-        indices = await matching_indices_async(normalized_pattern, lines)
-    except re.error as ex:
-        raise RoomException(f"invalid regular expression pattern: {ex}") from ex
-    return _format_grep(lines, indices, start_line, before, after)
-
-
-def _grep_input(text: str, pattern: str) -> tuple[str, list[str]]:
     normalized_pattern = pattern.strip()
     if normalized_pattern == "":
         raise RoomException("pattern must not be empty")
-    if len(text) > MAX_INPUT_BYTES:
-        raise RegexLimitError("regular expression input limit exceeded")
-    return normalized_pattern, text.splitlines()
 
+    try:
+        regex = re.compile(normalized_pattern)
+    except re.error as ex:
+        raise RoomException(f"invalid regular expression pattern: {ex}") from ex
 
-def _format_grep(
-    lines: list[str],
-    matched_indices: list[int],
-    start_line: int,
-    before: int,
-    after: int,
-) -> str:
+    lines = text.splitlines()
+    matched_indices: list[int] = []
+    for index, line in enumerate(lines):
+        if regex.search(line) is not None:
+            matched_indices.append(index)
+
     if len(matched_indices) == 0:
         return "No matches found."
 
-    # Matching indices are sorted. Add each context line at most once, even
-    # when a caller requests overlapping context around every matching line.
-    ordered_indices: list[int] = []
-    last_end = 0
+    included_indices: set[int] = set()
     for match_index in matched_indices:
-        start = max(last_end, 0, match_index - before)
+        start = max(0, match_index - before)
         end = min(len(lines), match_index + after + 1)
-        ordered_indices.extend(range(start, end))
-        last_end = max(last_end, end)
+        for line_index in range(start, end):
+            included_indices.add(line_index)
 
     matched_set = set(matched_indices)
+    ordered_indices = sorted(included_indices)
     results: list[str] = []
     previous_index: int | None = None
     for line_index in ordered_indices:
