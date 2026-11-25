@@ -1,6 +1,10 @@
 import pytest
+from uuid import UUID
+from jsonschema import ValidationError
 
+from meshagent.api.messaging import JsonContent
 from meshagent.tools import ToolContext
+from meshagent.tools.multi_tool import MultiTool
 from meshagent.tools.uuid import UuidV4Tool, UUIDToolkit
 
 
@@ -46,3 +50,64 @@ def test_uuid_toolkit_schema_remains_strict_for_openai() -> None:
     [tool] = toolkit.tools
     assert tool.name == "uuid_v4"
     assert (tool.input_schema or {}).get("required") == ["count"]
+    assert tool.input_schema["properties"]["count"]["maximum"] == 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1001, 10**30, " 1001 ", "1000000000000", 1e30])
+async def test_uuid_tool_rejects_before_generating(count, monkeypatch) -> None:
+    def unexpected_generation():
+        pytest.fail("an oversized request must not generate any UUIDs")
+
+    monkeypatch.setattr("meshagent.tools.uuid.uuid.uuid4", unexpected_generation)
+    with pytest.raises(ValueError, match="^count must not exceed 1000$"):
+        await UuidV4Tool().execute(ToolContext(caller=object()), count=count)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "content_types", "none"])
+async def test_uuid_toolkit_cannot_bypass_limit(mode, monkeypatch) -> None:
+    def unexpected_generation():
+        pytest.fail("an oversized toolkit request must not generate any UUIDs")
+
+    monkeypatch.setattr("meshagent.tools.uuid.uuid.uuid4", unexpected_generation)
+    error = ValidationError if mode == "full" else ValueError
+    with pytest.raises(error, match="1000"):
+        await UUIDToolkit().invoke(
+            context=ToolContext(caller=object()),
+            name="uuid_v4",
+            input=JsonContent(json={"count": 1001}),
+            validation_mode=mode,
+        )
+
+
+@pytest.mark.asyncio
+async def test_uuid_multitool_cannot_bypass_limit(monkeypatch) -> None:
+    def unexpected_generation():
+        pytest.fail("an oversized composed request must not generate any UUIDs")
+
+    monkeypatch.setattr("meshagent.tools.uuid.uuid.uuid4", unexpected_generation)
+    with pytest.raises(ValueError, match="^count must not exceed 1000$"):
+        await MultiTool(tools=[UuidV4Tool()]).execute(
+            context=ToolContext(caller=object()), uuid_v4={"count": 1001}
+        )
+
+
+@pytest.mark.asyncio
+async def test_uuid_tool_accepts_boundary_and_recovers_after_rejection() -> None:
+    toolkit = UUIDToolkit()
+    context = ToolContext(caller=object())
+    with pytest.raises(ValueError, match="1000"):
+        await toolkit.tools[0].execute(context, count=1001)
+
+    result = await toolkit.invoke(
+        context=context, name="uuid_v4", input=JsonContent(json={"count": 1000})
+    )
+    assert isinstance(result, JsonContent)
+    assert result.json["count"] == 1000
+    values = result.json["uuids"]
+    assert len(values) == len(set(values)) == 1000
+    assert all(
+        str(UUID(value)) == value and UUID(value).version == 4 for value in values
+    )
+    assert "uuid" in await toolkit.tools[0].execute(context, count=1)

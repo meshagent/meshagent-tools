@@ -49,7 +49,9 @@ def _error_content_for_exception(ex: Exception) -> ErrorContent:
 
 
 def _log_tool_call_failure(ex: Exception) -> None:
-    logger.warning(str(ex), exc_info=ex)
+    # Validation and provider exceptions can embed the complete input payload.
+    # The caller receives the detailed error; shared logs retain only its type.
+    logger.warning("tool call failed (%s)", type(ex).__name__)
 
 
 async def stream_tool_call(
@@ -271,6 +273,7 @@ class _RemoteToolkitWrapper(Toolkit):
             validation_mode=toolkit.validation_mode,
             public=toolkit.public if public is None else public,
             annotations=toolkit.annotations,
+            trace_tool_calls=toolkit.trace_tool_calls,
         )
         self._registration_id = None
 

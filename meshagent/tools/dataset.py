@@ -968,10 +968,10 @@ class DatasetToolkit(Toolkit):
             table: _normalize_dataset_tool_schema(schema)
             for table, schema in tables.items()
         }
-        tools = [
-            # ListTablesTool()
-            ExecuteSqlTool(room=room, namespace=namespace),
-        ]
+        tools = []
+        # SQL uses the host client's authority and can execute mutations or DDL.
+        if not read_only:
+            tools.append(ExecuteSqlTool(room=room, namespace=namespace))
 
         for table, schema in table_schemas.items():
             if not read_only:
