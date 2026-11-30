@@ -1018,10 +1018,11 @@ async def test_read_file_returns_binary_file_content_unchanged(tmp_path) -> None
 
 
 @pytest.mark.asyncio
-async def test_read_file_treats_yaml_as_text(tmp_path) -> None:
-    content = "name: webmaster\nversion: v1\n"
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+async def test_read_file_treats_yaml_as_text(tmp_path, newline) -> None:
+    content = newline.join(["name: webmaster", "version: v1", ""])
     file_path = tmp_path / "webmaster.yaml"
-    file_path.write_text(content, encoding="utf-8")
+    file_path.write_bytes(content.encode("utf-8"))
 
     toolkit = StorageToolkit(
         read_only=True,
@@ -1046,10 +1047,11 @@ async def test_read_file_treats_yaml_as_text(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_read_file_treats_json_as_text(tmp_path) -> None:
-    content = '{"name":"webmaster","version":"v1"}\n'
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+async def test_read_file_treats_json_as_text(tmp_path, newline) -> None:
+    content = '{"name":"webmaster","version":"v1"}' + newline
     file_path = tmp_path / "webmaster.json"
-    file_path.write_text(content, encoding="utf-8")
+    file_path.write_bytes(content.encode("utf-8"))
 
     toolkit = StorageToolkit(
         read_only=True,
@@ -1074,10 +1076,11 @@ async def test_read_file_treats_json_as_text(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_read_file_trims_storage_extension(tmp_path) -> None:
-    content = "name: webmaster\n"
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+async def test_read_file_trims_storage_extension(tmp_path, newline) -> None:
+    content = "name: webmaster" + newline
     file_path = tmp_path / "webmaster.yaml"
-    file_path.write_text(content, encoding="utf-8")
+    file_path.write_bytes(content.encode("utf-8"))
 
     toolkit = StorageToolkit(
         read_only=True,
@@ -1116,8 +1119,9 @@ async def test_local_storage_mount_uses_meshagent_mime_type_overrides(tmp_path) 
 
 
 @pytest.mark.asyncio
-async def test_grep_file_uses_offset(tmp_path) -> None:
-    content = "\n".join(
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+async def test_grep_file_uses_offset(tmp_path, newline) -> None:
+    content = newline.join(
         [
             "zero",
             "one",
@@ -1128,7 +1132,7 @@ async def test_grep_file_uses_offset(tmp_path) -> None:
         ]
     )
     file_path = tmp_path / "sample.txt"
-    file_path.write_text(content, encoding="utf-8")
+    file_path.write_bytes(content.encode("utf-8"))
 
     toolkit = StorageToolkit(
         read_only=True,

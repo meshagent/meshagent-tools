@@ -9,8 +9,176 @@ from meshagent.tools.blob import Blob
 from meshagent.tools.toolkit import ToolContext
 
 requires_local_io = pytest.mark.skipif(
-    os.name != "posix", reason="Local mounts require POSIX"
+    os.name not in {"posix", "nt"}, reason="Local mounts require POSIX or Windows"
 )
+requires_posix = pytest.mark.skipif(
+    os.name != "posix", reason="POSIX-specific race hook"
+)
+
+
+@pytest.mark.asyncio
+@requires_local_io
+@pytest.mark.parametrize("absolute", [False, True])
+async def test_local_mount_follows_confined_file_and_directory_links(
+    tmp_path, absolute
+):
+    root = tmp_path / "root"
+    directory = root / "real"
+    directory.mkdir(parents=True)
+    target = directory / "file.txt"
+    target.write_bytes(b"inside")
+    (root / "file-link").symlink_to(target if absolute else "real/file.txt")
+    (root / "dir-link").symlink_to(
+        directory if absolute else "real", target_is_directory=True
+    )
+    (root / "chain").symlink_to("dir-link")
+    (directory / "up").symlink_to("../file-link")
+    (root / "self").symlink_to(".", target_is_directory=True)
+    mount, resolve = local_mount(root)
+
+    for path in [
+        "/file-link",
+        "/dir-link/file.txt",
+        "/chain/file.txt",
+        "/real/up",
+        "/self/real/file.txt",
+    ]:
+        assert (await operate(mount, resolve(path), "read")).data == b"inside"
+        assert (await operate(mount, resolve(path), "url")).url == target.as_uri()
+    entries = await operate(mount, resolve("/dir-link"), "list")
+    assert {entry.name for entry in entries} == {"file.txt", "up"}
+    await operate(mount, resolve("/file-link"), "text")
+    assert target.read_bytes() == b"changed"
+    await operate(mount, resolve("/chain/nested/new.txt"), "create")
+    assert (directory / "nested/new.txt").read_bytes() == b"changed"
+    await operate(mount, resolve("/file-link"), "delete")
+    assert not (root / "file-link").is_symlink()
+    assert target.read_bytes() == b"changed"
+    await operate(mount, resolve("/dir-link/file.txt"), "delete")
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+@requires_local_io
+async def test_local_mount_confined_links_preserve_read_only_and_exclusive_creation(
+    tmp_path,
+):
+    target = tmp_path / "target"
+    target.write_bytes(b"inside")
+    (tmp_path / "existing").symlink_to("target")
+    (tmp_path / "dangling").symlink_to("new-target")
+    mount, resolve = local_mount(tmp_path)
+    for path in ["/existing", "/dangling"]:
+        with pytest.raises(RoomException, match="already exists"):
+            await operate(mount, resolve(path), "create")
+    assert not (tmp_path / "new-target").exists()
+    await operate(mount, resolve("/dangling"), "bytes")
+    assert (tmp_path / "new-target").read_bytes() == b"changed"
+    assert (tmp_path / "dangling").is_symlink()
+    readonly, resolve = local_mount(tmp_path, read_only=True)
+    assert (await operate(readonly, resolve("/existing"), "read")).data == b"inside"
+    for operation in ["text", "bytes", "create", "delete"]:
+        with pytest.raises(RoomException, match="read-only"):
+            await operate(readonly, resolve("/existing"), operation)
+    assert target.read_bytes() == b"inside"
+
+
+@pytest.mark.asyncio
+@requires_local_io
+@pytest.mark.parametrize(
+    "operation", ["read", "text", "bytes", "create", "list", "url", "delete"]
+)
+@pytest.mark.parametrize(
+    "target_kind", ["relative", "absolute", "prefix", "outside_then_back"]
+)
+async def test_local_mount_confined_resolver_rejects_escape_targets(
+    tmp_path, operation, target_kind
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "inside").write_bytes(b"inside")
+    outside = tmp_path / "root-other"
+    outside.mkdir()
+    canary = outside / "file"
+    canary.write_bytes(b"outside")
+    targets = {
+        "relative": "../root-other",
+        "absolute": str(outside),
+        "prefix": str(root) + "-other",
+        "outside_then_back": "../root",
+    }
+    (root / "link").symlink_to(targets[target_kind], target_is_directory=True)
+    mount, resolve = local_mount(root)
+    path = "/link" if operation == "list" else "/link/file"
+    with pytest.raises(RoomException):
+        await operate(mount, resolve(path), operation)
+    assert canary.read_bytes() == b"outside"
+    assert (root / "inside").read_bytes() == b"inside"
+    assert not (root / "file").exists()
+
+
+@pytest.mark.asyncio
+@requires_posix
+@pytest.mark.parametrize("swap_parent", [False, True])
+async def test_local_mount_confined_target_swap_at_open_fails_closed(
+    tmp_path, monkeypatch, swap_parent
+):
+    root = tmp_path / "root"
+    directory = root / "real"
+    directory.mkdir(parents=True)
+    (directory / "file").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"outside")
+    (root / "link").symlink_to("real/file")
+    mount, resolve = local_mount(root)
+    real_open = os.open
+    swapped = False
+
+    def swap_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if not swapped and path == ("real" if swap_parent else "file"):
+            swapped = True
+            if swap_parent:
+                directory.rename(root / "original")
+                directory.symlink_to(outside, target_is_directory=True)
+            else:
+                (directory / "file").unlink()
+                (directory / "file").symlink_to(outside / "file")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_open)
+    with pytest.raises(RoomException):
+        await operate(mount, resolve("/link"), "bytes")
+    assert swapped
+    assert (outside / "file").read_bytes() == b"outside"
+
+
+@pytest.mark.asyncio
+@requires_posix
+async def test_local_mount_link_swap_during_readlink_cannot_escape(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    link = root / "link"
+    link.symlink_to("file")
+    mount, resolve = local_mount(root)
+    real_readlink = os.readlink
+
+    def swap_readlink(path, *args, **kwargs):
+        if path == "link":
+            link.unlink()
+            link.symlink_to(outside)
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", swap_readlink)
+    with pytest.raises(RoomException, match="escapes"):
+        await operate(mount, resolve("/link"), "bytes")
+    assert outside.read_bytes() == b"outside"
 
 
 def local_mount(root: Path, *, read_only: bool = False):
@@ -167,7 +335,7 @@ async def test_local_mount_listing_does_not_stat_symlink_targets(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("swap_parent", [False, True])
-@requires_local_io
+@requires_posix
 async def test_local_mount_rejects_symlink_swap_at_open(
     tmp_path, monkeypatch, swap_parent
 ):
@@ -254,7 +422,7 @@ async def test_save_from_url_rechecks_destination_after_fetch(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-@requires_local_io
+@requires_posix
 async def test_local_mount_traverses_without_directory_read_permission(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
