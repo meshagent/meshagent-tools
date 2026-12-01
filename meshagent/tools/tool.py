@@ -250,6 +250,7 @@ class FunctionTool(BaseTool):
         name: str,
         input_schema: dict,
         strict: bool = True,
+        validates_input_in_executor: bool = False,
         output_spec: ToolContentSpec | None = None,
         output_schema: dict | None = None,
         defs: Optional[dict[str, dict]] = None,
@@ -284,6 +285,7 @@ class FunctionTool(BaseTool):
             fn=self.execute,
         )
         self.strict = strict
+        self.validates_input_in_executor = validates_input_in_executor
 
     async def execute(self, context: ToolContext, **kwargs):
         raise (Exception("Not implemented"))

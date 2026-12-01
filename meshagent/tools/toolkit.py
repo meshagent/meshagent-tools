@@ -421,39 +421,40 @@ class Toolkit:
                     else:
                         raise RoomException(f"tool '{name}' requires JSON object input")
 
-                    if validate_function_schema:
-                        schema = tool.input_schema
-                        if schema is None:
-                            raise RoomException(
-                                f"tool '{name}' is missing required function input schema"
-                            )
-                        schema_for_validation = {**schema}
-                        if tool.defs is not None:
-                            schema_for_validation["$defs"] = {**tool.defs}
-
-                        normalized_arguments = (
-                            _coerce_missing_nullable_required_arguments(
-                                schema=schema_for_validation,
-                                arguments=normalized_arguments,
-                            )
-                        )
-                        validate(normalized_arguments, schema_for_validation)
-                    else:
-                        schema = tool.input_schema
-                        if schema is not None:
-                            schema_for_normalization = {**schema}
+                    if not tool.validates_input_in_executor:
+                        if validate_function_schema:
+                            schema = tool.input_schema
+                            if schema is None:
+                                raise RoomException(
+                                    f"tool '{name}' is missing required function input schema"
+                                )
+                            schema_for_validation = {**schema}
                             if tool.defs is not None:
-                                schema_for_normalization["$defs"] = {**tool.defs}
+                                schema_for_validation["$defs"] = {**tool.defs}
+
                             normalized_arguments = (
                                 _coerce_missing_nullable_required_arguments(
-                                    schema=schema_for_normalization,
+                                    schema=schema_for_validation,
                                     arguments=normalized_arguments,
                                 )
                             )
+                            validate(normalized_arguments, schema_for_validation)
+                        else:
+                            schema = tool.input_schema
+                            if schema is not None:
+                                schema_for_normalization = {**schema}
+                                if tool.defs is not None:
+                                    schema_for_normalization["$defs"] = {**tool.defs}
+                                normalized_arguments = (
+                                    _coerce_missing_nullable_required_arguments(
+                                        schema=schema_for_normalization,
+                                        arguments=normalized_arguments,
+                                    )
+                                )
 
-                        normalized_arguments = tool.normalize_execution_arguments(
-                            normalized_arguments
-                        )
+                            normalized_arguments = tool.normalize_execution_arguments(
+                                normalized_arguments
+                            )
 
                     span.set_attribute(
                         "arguments",
@@ -587,6 +588,12 @@ class Toolkit:
             return validated_output_stream()
 
         normalized_output = ensure_content(execution_result)
+        if (
+            isinstance(tool, FunctionTool)
+            and tool.validates_input_in_executor
+            and isinstance(normalized_output, ErrorContent)
+        ):
+            return normalized_output
         self._validate_stream_mode(
             tool_name=name,
             direction="output",
