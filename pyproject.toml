@@ -25,7 +25,7 @@ dynamic = ["version", "readme"]
 [project.urls]
 Documentation = "https://docs.meshagent.com"
 Website = "https://www.meshagent.com"
-Source = "https://www.meshagent.com"
+Source = "https://github.com/meshagent/meshagent-tools"
 
 [tool.setuptools.packages.find]
 include = ["meshagent.*"]
